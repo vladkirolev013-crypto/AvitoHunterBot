@@ -3,9 +3,9 @@ import random
 import sqlite3
 from datetime import datetime
 from aiogram import Bot, Dispatcher, types, F
-from aiogram.filters import Command, StateFilter
-from aiogram.fsm import State, StatesGroup  # <-- ИСПРАВЛЕНО
+from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup  # <--- ПРАВИЛЬНЫЙ ИМПОРТ
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 import logging
 import requests
@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS seen_ads (
 """)
 conn.commit()
 
-# ========== FSM (States) ==========
+# ========== FSM ==========
 class AddQueryStates(StatesGroup):
     waiting_for_keyword = State()
     waiting_for_city = State()
@@ -73,17 +73,15 @@ def main_menu_keyboard():
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
-# ========== User-Agent для маскировки ==========
+# ========== User-Agent ==========
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
 ]
 
-# ========== ФУНКЦИЯ ПАРСИНГА С ФИЛЬТРАЦИЕЙ ==========
+# ========== ПАРСИНГ ==========
 def parse_avito(keyword, city=None, min_price=None, max_price=None):
-    """Парсит Avito с фильтрацией и защитой"""
-    # Строим URL
     base_url = "https://www.avito.ru"
     if city:
         url = f"{base_url}/{city}?q={keyword}"
@@ -287,8 +285,7 @@ async def help_cmd(callback: types.CallbackQuery):
         "2️⃣ Введи ключевое слово (обязательно)\n"
         "3️⃣ Введи город или 'пропустить'\n"
         "4️⃣ Введи цены или 0 для пропуска\n\n"
-        "Бот сам проверит новые объявления и пришлёт уведомления с фото.\n"
-        "Если не приходят уведомления — Avito поменял верстку, нужно обновить код.",
+        "Бот сам проверит новые объявления и пришлёт уведомления с фото.",
         reply_markup=main_menu_keyboard()
     )
     await callback.answer()
@@ -301,7 +298,7 @@ async def back_menu(callback: types.CallbackQuery):
     )
     await callback.answer()
 
-# ========== ФОНОВЫЙ ПРОЦЕСС ПРОВЕРКИ ==========
+# ========== ФОНОВЫЙ ПРОЦЕСС ==========
 async def check_avito_loop():
     while True:
         try:
