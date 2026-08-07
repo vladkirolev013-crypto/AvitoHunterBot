@@ -5,15 +5,25 @@ from datetime import datetime
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-import logging
 import requests
 from bs4 import BeautifulSoup
 import time
+import logging
 
+# ========== НАСТРОЙКИ ==========
 TOKEN = "8765592284:AAFBd9UL8ld_KxxpFdj20aZvu4u2CLO2Ogk"
+ADMIN_ID = 8746212340  # ТВОЙ TELEGRAM ID
+
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
-logging.basicConfig(level=logging.INFO)
+
+# ========== ЛОГИ В TELEGRAM ==========
+async def send_log(text):
+    """Отправляет лог только админу"""
+    try:
+        await bot.send_message(ADMIN_ID, f"📋 {text}")
+    except:
+        pass
 
 # ========== БАЗА ДАННЫХ ==========
 conn = sqlite3.connect("avito_bot.db", check_same_thread=False)
@@ -50,6 +60,8 @@ CREATE TABLE IF NOT EXISTS seen_ads (
 )
 """)
 conn.commit()
+
+await send_log("✅ База данных готова")
 
 # ========== КЛАВИАТУРЫ ==========
 def main_menu():
@@ -103,27 +115,27 @@ def parse_avito(keyword, city=None, min_price=None, max_price=None):
                     "photo": photo_tag.get("src") if photo_tag else None,
                 })
         return result
-    except:
+    except Exception as e:
         return []
+
+# ========== ВРЕМЕННОЕ ХРАНИЛИЩЕ ==========
+user_data = {}
 
 # ========== ХЭНДЛЕРЫ ==========
 @dp.message(Command("start"))
 async def start(message: types.Message):
+    await send_log(f"🔵 Пользователь {message.chat.id} запустил бота")
     await message.answer(
         "🚀 Привет! Я бот для мониторинга Avito.\n\n"
-        "Нажми '➕ Добавить поиск' и введи запрос.\n"
-        "Потом введи город или 'пропустить'.\n"
-        "Потом введи цены или 0 для пропуска.",
+        "Нажми '➕ Добавить поиск' и введи запрос.",
         reply_markup=main_menu()
     )
-
-# Временное хранилище для состояний (проще, чем FSM)
-user_data = {}
 
 @dp.callback_query(F.data == "add_query")
 async def add_query_start(callback: types.CallbackQuery):
     chat_id = callback.from_user.id
     user_data[chat_id] = {"step": "keyword"}
+    await send_log(f"➕ Пользователь {chat_id} начал добавлять поиск")
     await callback.message.edit_text("🔍 Введите ключевое слово:")
     await callback.answer()
 
@@ -166,6 +178,8 @@ async def handle_steps(message: types.Message):
             """, (chat_id, data['keyword'], data['city'], data['min_price'], max_price, datetime.now().isoformat()))
             conn.commit()
             
+            await send_log(f"✅ Пользователь {chat_id} добавил поиск: {data['keyword']}")
+            
             del user_data[chat_id]
             
             await message.answer(
@@ -175,8 +189,8 @@ async def handle_steps(message: types.Message):
                 f"💰 {data['min_price'] or '0'} - {max_price or '∞'}",
                 reply_markup=main_menu()
             )
-        except:
-            await message.answer("❌ Введите число!")
+        except Exception as e:
+            await message.answer("❌ Ошибка! Попробуй снова.")
 
 @dp.callback_query(F.data == "my_queries")
 async def show_queries(callback: types.CallbackQuery):
@@ -222,19 +236,29 @@ async def stop_query(callback: types.CallbackQuery):
     q_id = int(callback.data.split("_")[1])
     cursor.execute("UPDATE queries SET is_active = 0 WHERE id = ?", (q_id,))
     conn.commit()
+    await send_log(f"⏹ Пользователь {callback.from_user.id} остановил поиск {q_id}")
     await callback.message.edit_text("✅ Поиск остановлен.", reply_markup=main_menu())
     await callback.answer()
 
 # ========== ФОНОВЫЙ ПРОЦЕСС ==========
 async def check_avito_loop():
+    await send_log("🔄 Фоновый процесс запущен")
+    
     while True:
         try:
+            await send_log("🔍 Начинаю проверку Авито...")
+            
             cursor.execute("SELECT id, chat_id, keyword, city, min_price, max_price FROM queries WHERE is_active = 1")
             queries = cursor.fetchall()
             
+            await send_log(f"📊 Активных запросов: {len(queries)}")
+            
             for q in queries:
                 q_id, chat_id, keyword, city, min_price, max_price = q
+                await send_log(f"🔍 Проверяю: {keyword} в {city or 'России'}")
+                
                 ads = parse_avito(keyword, city, min_price, max_price)
+                await send_log(f"📦 Найдено: {len(ads)} объявлений")
                 
                 for ad in ads:
                     cursor.execute("SELECT id FROM seen_ads WHERE ad_id = ?", (ad['id'],))
@@ -248,19 +272,25 @@ async def check_avito_loop():
                             await bot.send_photo(chat_id, ad['photo'], caption=text)
                         else:
                             await bot.send_message(chat_id, text)
-                    except:
-                        pass
+                        await send_log(f"✅ Отправлено: {ad['title'][:30]}")
+                    except Exception as e:
+                        await send_log(f"❌ Ошибка отправки: {e}")
                     
                     cursor.execute("INSERT INTO seen_ads (ad_id, query_id, seen_at) VALUES (?, ?, ?)",
                                    (ad['id'], q_id, datetime.now().isoformat()))
                     conn.commit()
+            
+            wait = random.randint(180, 420)
+            await send_log(f"⏳ Следующая проверка через {wait//60} минут")
+            
         except Exception as e:
-            print(f"Ошибка: {e}")
+            await send_log(f"❌ Ошибка в фоновом процессе: {e}")
         
         await asyncio.sleep(random.randint(180, 420))
 
 # ========== ЗАПУСК ==========
 async def main():
+    await send_log("🚀 Бот запущен!")
     asyncio.create_task(check_avito_loop())
     await dp.start_polling(bot)
 
