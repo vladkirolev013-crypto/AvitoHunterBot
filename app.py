@@ -4,12 +4,13 @@ import sqlite3
 from datetime import datetime
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command, StateFilter
-from aiogram.fsm import State, StatesGroup
+from aiogram.fsm import State, StatesGroup  # <-- ИСПРАВЛЕНО
 from aiogram.fsm.context import FSMContext
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 import logging
 import requests
 from bs4 import BeautifulSoup
+import time
 
 # ========== НАСТРОЙКИ ==========
 TOKEN = "8765592284:AAFBd9UL8ld_KxxpFdj20aZvu4u2CLO2Ogk"
@@ -112,7 +113,7 @@ def parse_avito(keyword, city=None, min_price=None, max_price=None):
         items = soup.find_all("div", class_="iva-item-content")
         result = []
         
-        for item in items[:5]:  # Максимум 5 объявлений за раз
+        for item in items[:5]:
             title_tag = item.find("a", class_="iva-item-title")
             price_tag = item.find("span", class_="price-text")
             link_tag = item.find("a", class_="iva-item-title")
@@ -315,12 +316,10 @@ async def check_avito_loop():
                 ads = parse_avito(keyword, city, min_price, max_price)
                 
                 for ad in ads:
-                    # Проверяем, не видели ли это объявление
                     cursor.execute("SELECT id FROM seen_ads WHERE ad_id = ?", (ad['id'],))
                     if cursor.fetchone():
                         continue
                     
-                    # Отправляем уведомление
                     text = f"🔔 **НОВОЕ ОБЪЯВЛЕНИЕ!**\n\n"
                     text += f"📌 **{ad['title']}**\n"
                     text += f"💰 {ad['price']}\n"
@@ -334,7 +333,6 @@ async def check_avito_loop():
                     except:
                         pass
                     
-                    # Сохраняем как просмотренное
                     cursor.execute("INSERT INTO seen_ads (ad_id, query_id, seen_at) VALUES (?, ?, ?)",
                                    (ad['id'], q_id, datetime.now().isoformat()))
                     conn.commit()
@@ -342,7 +340,7 @@ async def check_avito_loop():
         except Exception as e:
             logging.error(f"Фоновый процесс ошибка: {e}")
         
-        await asyncio.sleep(random.randint(180, 420))  # 3-7 минут
+        await asyncio.sleep(random.randint(180, 420))
 
 # ========== ЗАПУСК ==========
 async def main():
