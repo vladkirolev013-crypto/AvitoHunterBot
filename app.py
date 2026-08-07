@@ -1,182 +1,353 @@
-import telebot
+import asyncio
+import random
 import sqlite3
+from datetime import datetime
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command, StateFilter
+from aiogram.fsm import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+import logging
 import requests
 from bs4 import BeautifulSoup
-import time
-import threading
-from datetime import datetime
-import random
-import os
 
-# ===== ТОКЕН БОТА =====
+# ========== НАСТРОЙКИ ==========
 TOKEN = "8765592284:AAFBd9UL8ld_KxxpFdj20aZvu4u2CLO2Ogk"
-bot = telebot.TeleBot(TOKEN)
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+logging.basicConfig(level=logging.INFO)
 
-# ===== БАЗА ДАННЫХ =====
+# ========== БАЗА ДАННЫХ ==========
 conn = sqlite3.connect("avito_bot.db", check_same_thread=False)
 cursor = conn.cursor()
+
 cursor.execute("""
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER UNIQUE,
+    username TEXT,
+    registered_at TEXT
+)
+""")
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS queries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     chat_id INTEGER,
-    link TEXT,
-    last_check TEXT,
-    is_active INTEGER DEFAULT 1
+    keyword TEXT,
+    city TEXT,
+    min_price INTEGER,
+    max_price INTEGER,
+    is_active INTEGER DEFAULT 1,
+    created_at TEXT,
+    FOREIGN KEY(chat_id) REFERENCES users(chat_id)
+)
+""")
+
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS seen_ads (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ad_id TEXT UNIQUE,
+    query_id INTEGER,
+    seen_at TEXT,
+    FOREIGN KEY(query_id) REFERENCES queries(id)
 )
 """)
 conn.commit()
 
-# ===== СПИСОК USER-AGENT ДЛЯ МАСКИРОВКИ =====
+# ========== FSM (States) ==========
+class AddQueryStates(StatesGroup):
+    waiting_for_keyword = State()
+    waiting_for_city = State()
+    waiting_for_min_price = State()
+    waiting_for_max_price = State()
+
+# ========== КЛАВИАТУРЫ ==========
+def main_menu_keyboard():
+    buttons = [
+        [InlineKeyboardButton(text="➕ Добавить поиск", callback_data="add_query")],
+        [InlineKeyboardButton(text="📋 Мои поиски", callback_data="my_queries")],
+        [InlineKeyboardButton(text="⏹ Остановить поиск", callback_data="stop_query")],
+        [InlineKeyboardButton(text="❓ Помощь", callback_data="help")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+# ========== User-Agent для маскировки ==========
 USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
 ]
 
-# ===== ФУНКЦИЯ ПАРСИНГА С ЗАЩИТОЙ =====
-def parse_avito(link):
-    """Парсит Avito с защитой от блокировок"""
+# ========== ФУНКЦИЯ ПАРСИНГА С ФИЛЬТРАЦИЕЙ ==========
+def parse_avito(keyword, city=None, min_price=None, max_price=None):
+    """Парсит Avito с фильтрацией и защитой"""
+    # Строим URL
+    base_url = "https://www.avito.ru"
+    if city:
+        url = f"{base_url}/{city}?q={keyword}"
+    else:
+        url = f"{base_url}/rossiya?q={keyword}"
+    
+    if min_price:
+        url += f"&p={min_price}"
+    if max_price:
+        url += f"&pmax={max_price}"
+    
     headers = {
         "User-Agent": random.choice(USER_AGENTS),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-        "Accept-Language": "ru-RU,ru;q=0.8,en-US;q=0.5,en;q=0.3",
-        "Accept-Encoding": "gzip, deflate, br",
-        "Connection": "keep-alive",
-        "Upgrade-Insecure-Requests": "1",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
-        "Cache-Control": "max-age=0",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9",
+        "Accept-Language": "ru-RU,ru;q=0.8",
     }
     
     try:
-        # Случайная задержка перед запросом (3-7 секунд)
-        time.sleep(random.uniform(3, 7))
+        time.sleep(random.uniform(3, 6))
+        response = requests.get(url, headers=headers, timeout=15)
         
-        response = requests.get(link, headers=headers, timeout=15)
-        
-        # Если Авито вернул капчу
         if "captcha" in response.text.lower():
-            print("⚠️ Обнаружена капча! Пауза 5 минут...")
-            time.sleep(300)
+            logging.warning("⚠️ Обнаружена капча!")
             return []
         
         soup = BeautifulSoup(response.text, "html.parser")
-        
-        # Ищем объявления (актуальные классы Avito)
         items = soup.find_all("div", class_="iva-item-content")
         result = []
         
-        for item in items[:3]:  # Берём первые 3 объявления
+        for item in items[:5]:  # Максимум 5 объявлений за раз
             title_tag = item.find("a", class_="iva-item-title")
             price_tag = item.find("span", class_="price-text")
             link_tag = item.find("a", class_="iva-item-title")
+            photo_tag = item.find("img", class_="photo-image")
+            ad_id = item.get("data-item-id")
             
             if title_tag and price_tag and link_tag:
                 title = title_tag.get_text(strip=True)
                 price = price_tag.get_text(strip=True)
                 link = "https://avito.ru" + link_tag.get("href", "")
+                photo = photo_tag.get("src") if photo_tag else None
                 
                 result.append({
+                    "id": ad_id or str(hash(link)),
                     "title": title,
                     "price": price,
                     "link": link,
-                    "time": datetime.now().strftime("%H:%M")
+                    "photo": photo,
                 })
         
         return result
-        
-    except requests.exceptions.Timeout:
-        print("⏰ Таймаут запроса")
-        return []
     except Exception as e:
-        print(f"❌ Ошибка: {e}")
+        logging.error(f"Парсинг ошибка: {e}")
         return []
 
-# ===== ФОНОВЫЙ ПРОЦЕСС (ПРОВЕРКА КАЖДЫЕ 5-10 МИНУТ) =====
-def check_all_links():
-    while True:
-        try:
-            cursor.execute("SELECT chat_id, link FROM users WHERE is_active = 1")
-            users = cursor.fetchall()
-            
-            for chat_id, link in users:
-                items = parse_avito(link)
-                
-                if items:
-                    for item in items:
-                        text = f"""🔔 НОВОЕ ОБЪЯВЛЕНИЕ!
-
-📌 {item['title']}
-💰 {item['price']}
-🕐 {item['time']}
-🔗 {item['link']}"""
-                        
-                        try:
-                            bot.send_message(chat_id, text)
-                        except:
-                            pass
-                    
-                    cursor.execute(
-                        "UPDATE users SET last_check = ? WHERE chat_id = ?", 
-                        (datetime.now().isoformat(), chat_id)
-                    )
-                    conn.commit()
-                    
-        except Exception as e:
-            print(f"❌ Ошибка в фоне: {e}")
-        
-        # Случайный интервал от 5 до 10 минут
-        wait_time = random.randint(300, 600)
-        print(f"⏳ Следующая проверка через {wait_time//60} минут")
-        time.sleep(wait_time)
-
-# ===== ОБРАБОТЧИКИ КОМАНД =====
-@bot.message_handler(commands=['start'])
-def start(message):
-    bot.reply_to(
-        message, 
-        "Привет! Я AvitoHunterBot.\n\n"
-        "Просто отправь мне ссылку на поиск Avito, и я буду отслеживать новые объявления.\n\n"
-        "Пример ссылки:\n"
-        "https://www.avito.ru/moskva?q=iphone+14"
+# ========== ХЭНДЛЕРЫ ==========
+@dp.message(Command("start"))
+async def start(message: types.Message):
+    chat_id = message.chat.id
+    username = message.from_user.username or "Unknown"
+    
+    cursor.execute("INSERT OR IGNORE INTO users (chat_id, username, registered_at) VALUES (?, ?, ?)",
+                   (chat_id, username, datetime.now().isoformat()))
+    conn.commit()
+    
+    await message.answer(
+        f"🚀 Привет, {message.from_user.first_name}!\n\n"
+        "Я супер-мега бот для мониторинга Avito.\n\n"
+        "📌 Что я умею:\n"
+        "• Отслеживаю несколько поисковых запросов\n"
+        "• Фильтрую по цене и городу\n"
+        "• Присылаю фото и ссылки на новые объявления\n"
+        "• Не даю дубликатов\n"
+        "• Работаю даже при блокировках\n\n"
+        "Нажми '➕ Добавить поиск', чтобы начать.",
+        reply_markup=main_menu_keyboard()
     )
 
-@bot.message_handler(func=lambda message: True)
-def save_link(message):
-    if "avito.ru" in message.text.lower():
+@dp.callback_query(F.data == "add_query")
+async def add_query_start(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.edit_text(
+        "🔍 Введите ключевое слово для поиска (например, 'iPhone 14'):"
+    )
+    await state.set_state(AddQueryStates.waiting_for_keyword)
+    await callback.answer()
+
+@dp.message(AddQueryStates.waiting_for_keyword)
+async def add_query_keyword(message: types.Message, state: FSMContext):
+    await state.update_data(keyword=message.text.strip())
+    await message.answer("📍 Введите город (или отправьте 'пропустить' для поиска по всей России):")
+    await state.set_state(AddQueryStates.waiting_for_city)
+
+@dp.message(AddQueryStates.waiting_for_city)
+async def add_query_city(message: types.Message, state: FSMContext):
+    city = None if message.text.lower() == "пропустить" else message.text.strip()
+    await state.update_data(city=city)
+    await message.answer("💰 Введите минимальную цену (или 0 для пропуска):")
+    await state.set_state(AddQueryStates.waiting_for_min_price)
+
+@dp.message(AddQueryStates.waiting_for_min_price)
+async def add_query_min_price(message: types.Message, state: FSMContext):
+    try:
+        min_price = int(message.text.strip())
+        await state.update_data(min_price=min_price if min_price > 0 else None)
+        await message.answer("💰 Введите максимальную цену (или 0 для пропуска):")
+        await state.set_state(AddQueryStates.waiting_for_max_price)
+    except ValueError:
+        await message.answer("❌ Введите число!")
+
+@dp.message(AddQueryStates.waiting_for_max_price)
+async def add_query_max_price(message: types.Message, state: FSMContext):
+    try:
+        max_price = int(message.text.strip())
+        data = await state.get_data()
         chat_id = message.chat.id
-        link = message.text.strip()
         
-        # Проверяем, есть ли уже такая ссылка
-        cursor.execute(
-            "SELECT id FROM users WHERE chat_id = ? AND link = ?", 
-            (chat_id, link)
-        )
-        
-        if cursor.fetchone():
-            bot.reply_to(message, "⚠️ Эта ссылка уже сохранена.")
-            return
-        
-        # Сохраняем в базу
-        cursor.execute(
-            "INSERT INTO users (chat_id, link, last_check) VALUES (?, ?, ?)", 
-            (chat_id, link, datetime.now().isoformat())
-        )
+        cursor.execute("""
+            INSERT INTO queries (chat_id, keyword, city, min_price, max_price, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (chat_id, data['keyword'], data['city'], data['min_price'], 
+              max_price if max_price > 0 else None, datetime.now().isoformat()))
         conn.commit()
         
-        bot.reply_to(message, "✅ Ссылка сохранена! Начинаю отслеживать.")
-    else:
-        bot.reply_to(message, "❌ Отправьте ссылку с Avito.ru")
+        await state.clear()
+        await message.answer(
+            f"✅ Поиск добавлен!\n\n"
+            f"🔍 Запрос: {data['keyword']}\n"
+            f"📍 Город: {data['city'] or 'Россия'}\n"
+            f"💰 Цена: от {data['min_price'] or '0'} до {max_price or '∞'}",
+            reply_markup=main_menu_keyboard()
+        )
+    except ValueError:
+        await message.answer("❌ Введите число!")
 
-# ===== ЗАПУСК =====
+@dp.callback_query(F.data == "my_queries")
+async def show_queries(callback: types.CallbackQuery):
+    chat_id = callback.from_user.id
+    cursor.execute("""
+        SELECT id, keyword, city, min_price, max_price, is_active 
+        FROM queries WHERE chat_id = ? AND is_active = 1
+    """, (chat_id,))
+    queries = cursor.fetchall()
+    
+    if not queries:
+        await callback.message.edit_text(
+            "📭 У вас нет активных поисков. Добавьте новый через меню.",
+            reply_markup=main_menu_keyboard()
+        )
+        await callback.answer()
+        return
+    
+    text = "📋 **Ваши активные поиски:**\n\n"
+    for q in queries:
+        text += f"🔹 ID: {q[0]} | {q[1]}\n"
+        text += f"   📍 {q[2] or 'Россия'} | 💰 {q[3] or '0'} - {q[4] or '∞'}\n\n"
+    
+    await callback.message.edit_text(text, reply_markup=main_menu_keyboard())
+    await callback.answer()
+
+@dp.callback_query(F.data == "stop_query")
+async def stop_query_start(callback: types.CallbackQuery):
+    chat_id = callback.from_user.id
+    cursor.execute("SELECT id, keyword FROM queries WHERE chat_id = ? AND is_active = 1", (chat_id,))
+    queries = cursor.fetchall()
+    
+    if not queries:
+        await callback.message.edit_text("📭 Нет активных поисков для остановки.")
+        await callback.answer()
+        return
+    
+    buttons = []
+    for q in queries:
+        buttons.append([InlineKeyboardButton(
+            text=f"⏹ {q[1]} (ID: {q[0]})",
+            callback_data=f"stop_{q[0]}"
+        )])
+    buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back")])
+    
+    await callback.message.edit_text(
+        "Выберите поиск для остановки:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("stop_"))
+async def stop_query_confirm(callback: types.CallbackQuery):
+    query_id = int(callback.data.split("_")[1])
+    cursor.execute("UPDATE queries SET is_active = 0 WHERE id = ?", (query_id,))
+    conn.commit()
+    await callback.message.edit_text(
+        "✅ Поиск остановлен.",
+        reply_markup=main_menu_keyboard()
+    )
+    await callback.answer()
+
+@dp.callback_query(F.data == "help")
+async def help_cmd(callback: types.CallbackQuery):
+    await callback.message.edit_text(
+        "❓ **Помощь**\n\n"
+        "1️⃣ Нажми '➕ Добавить поиск'\n"
+        "2️⃣ Введи ключевое слово (обязательно)\n"
+        "3️⃣ Введи город или 'пропустить'\n"
+        "4️⃣ Введи цены или 0 для пропуска\n\n"
+        "Бот сам проверит новые объявления и пришлёт уведомления с фото.\n"
+        "Если не приходят уведомления — Avito поменял верстку, нужно обновить код.",
+        reply_markup=main_menu_keyboard()
+    )
+    await callback.answer()
+
+@dp.callback_query(F.data == "back")
+async def back_menu(callback: types.CallbackQuery):
+    await callback.message.edit_text(
+        "Главное меню:",
+        reply_markup=main_menu_keyboard()
+    )
+    await callback.answer()
+
+# ========== ФОНОВЫЙ ПРОЦЕСС ПРОВЕРКИ ==========
+async def check_avito_loop():
+    while True:
+        try:
+            cursor.execute("""
+                SELECT q.id, q.chat_id, q.keyword, q.city, q.min_price, q.max_price 
+                FROM queries q WHERE q.is_active = 1
+            """)
+            queries = cursor.fetchall()
+            
+            for query in queries:
+                q_id, chat_id, keyword, city, min_price, max_price = query
+                ads = parse_avito(keyword, city, min_price, max_price)
+                
+                for ad in ads:
+                    # Проверяем, не видели ли это объявление
+                    cursor.execute("SELECT id FROM seen_ads WHERE ad_id = ?", (ad['id'],))
+                    if cursor.fetchone():
+                        continue
+                    
+                    # Отправляем уведомление
+                    text = f"🔔 **НОВОЕ ОБЪЯВЛЕНИЕ!**\n\n"
+                    text += f"📌 **{ad['title']}**\n"
+                    text += f"💰 {ad['price']}\n"
+                    text += f"🔗 [Ссылка]({ad['link']})"
+                    
+                    try:
+                        if ad['photo']:
+                            await bot.send_photo(chat_id, ad['photo'], caption=text, parse_mode="Markdown")
+                        else:
+                            await bot.send_message(chat_id, text, parse_mode="Markdown")
+                    except:
+                        pass
+                    
+                    # Сохраняем как просмотренное
+                    cursor.execute("INSERT INTO seen_ads (ad_id, query_id, seen_at) VALUES (?, ?, ?)",
+                                   (ad['id'], q_id, datetime.now().isoformat()))
+                    conn.commit()
+        
+        except Exception as e:
+            logging.error(f"Фоновый процесс ошибка: {e}")
+        
+        await asyncio.sleep(random.randint(180, 420))  # 3-7 минут
+
+# ========== ЗАПУСК ==========
+async def main():
+    asyncio.create_task(check_avito_loop())
+    await dp.start_polling(bot)
+
 if __name__ == "__main__":
-    # Запускаем фоновый процесс
-    thread = threading.Thread(target=check_all_links, daemon=True)
-    thread.start()
-    
-    print("🚀 Бот запущен!")
-    print(f"📊 В базе {cursor.execute('SELECT COUNT(*) FROM users').fetchone()[0]} пользователей")
-    
-    bot.infinity_polling()
+    asyncio.run(main())
