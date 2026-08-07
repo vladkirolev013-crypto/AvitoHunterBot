@@ -1,4 +1,3 @@
-
 import asyncio
 import random
 import sqlite3
@@ -9,26 +8,34 @@ from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from bs4 import BeautifulSoup
+import logging
+from io import StringIO
+import sys
 
-# ----- НАСТРОЙКИ -----
+# ========== НАСТРОЙКИ ==========
 TOKEN = "8765592284:AAFBd9UL8ld_KxxpFdj20aZvu4u2CLO2Ogk"
 ADMIN_ID = 8746212340  # ТВОЙ TELEGRAM ID
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
-# ----- ФУНКЦИЯ ЛОГИРОВАНИЯ В ТЕЛЕГРАМ -----
-async def send_log(text):
-    try:
-        await bot.send_message(ADMIN_ID, f"📋 {text}")
-    except Exception as e:
-        print(f"Log error: {e}")
+# ========== ЛОГИРОВАНИЕ В ПАМЯТЬ ==========
+log_storage = []
 
-# ----- БАЗА ДАННЫХ (SQLite) -----
+def add_log(text):
+    """Сохраняет лог в память с временем"""
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    log_entry = f"[{timestamp}] {text}"
+    log_storage.append(log_entry)
+    # Храним только последние 100 логов
+    if len(log_storage) > 100:
+        log_storage.pop(0)
+    print(log_entry)
+
+# ========== БАЗА ДАННЫХ ==========
 conn = sqlite3.connect("avito_bot.db", check_same_thread=False)
 cursor = conn.cursor()
 
-# Создаём таблицы, если их нет
 cursor.execute("""
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,24 +69,25 @@ CREATE TABLE IF NOT EXISTS seen_ads (
 )
 """)
 conn.commit()
+add_log("✅ База данных готова")
 
-# ----- КЛАВИАТУРЫ -----
+# ========== КЛАВИАТУРЫ ==========
 def main_menu():
     buttons = [
         [InlineKeyboardButton(text="➕ Добавить поиск", callback_data="add_query")],
         [InlineKeyboardButton(text="📋 Мои поиски", callback_data="my_queries")],
         [InlineKeyboardButton(text="⏹ Остановить поиск", callback_data="stop_query")],
+        [InlineKeyboardButton(text="📊 Логи", callback_data="show_logs")],
     ]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
-# ----- ПАРСИНГ AVITO (С ЗАЩИТОЙ) -----
+# ========== ПАРСИНГ AVITO ==========
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
 ]
 
 def parse_avito(keyword, city=None, min_price=None, max_price=None):
-    # Формируем URL для поиска
     base_url = "https://www.avito.ru"
     if city:
         url = f"{base_url}/{city}?q={keyword}"
@@ -94,19 +102,18 @@ def parse_avito(keyword, city=None, min_price=None, max_price=None):
     headers = {"User-Agent": random.choice(USER_AGENTS)}
 
     try:
-        # Задержка для имитации человека
         time.sleep(random.uniform(2, 5))
         response = requests.get(url, headers=headers, timeout=15)
 
-        # Проверка на капчу
         if "captcha" in response.text.lower():
+            add_log("⚠️ Обнаружена капча")
             return []
 
         soup = BeautifulSoup(response.text, "html.parser")
         items = soup.find_all("div", class_="iva-item-content")
         result = []
 
-        for item in items[:5]:  # Берём не более 5 объявлений
+        for item in items[:5]:
             title_tag = item.find("a", class_="iva-item-title")
             price_tag = item.find("span", class_="price-text")
             link_tag = item.find("a", class_="iva-item-title")
@@ -124,15 +131,15 @@ def parse_avito(keyword, city=None, min_price=None, max_price=None):
         return result
 
     except Exception as e:
+        add_log(f"❌ Ошибка парсинга: {e}")
         return []
 
-# ----- ВРЕМЕННОЕ ХРАНИЛИЩЕ ДЛЯ СОСТОЯНИЙ -----
+# ========== ВРЕМЕННОЕ ХРАНИЛИЩЕ ==========
 user_data = {}
 
-# ----- ОБРАБОТЧИКИ КОМАНД (aiogram 3) -----
+# ========== ХЭНДЛЕРЫ ==========
 @dp.message(Command("start"))
 async def start(message: types.Message):
-    # Сохраняем пользователя в БД
     chat_id = message.chat.id
     username = message.from_user.username or "Unknown"
 
@@ -140,18 +147,66 @@ async def start(message: types.Message):
                    (chat_id, username, datetime.now().isoformat()))
     conn.commit()
 
-    await send_log(f"🔵 Пользователь @{username} ({chat_id}) запустил бота")
+    add_log(f"🔵 Пользователь @{username} ({chat_id}) запустил бота")
     await message.answer(
         "🚀 Привет! Я бот для мониторинга Avito.\n\n"
-        "Нажми '➕ Добавить поиск' и введи запрос.",
+        "Нажми '➕ Добавить поиск' и введи запрос.\n"
+        "Нажми '📊 Логи' чтобы увидеть последние логи.",
         reply_markup=main_menu()
     )
+
+# ========== КОМАНДА /LOGS (ТОЛЬКО ДЛЯ АДМИНА) ==========
+@dp.message(Command("logs"))
+async def get_logs(message: types.Message):
+    if message.chat.id != ADMIN_ID:
+        await message.answer("⛔ Доступ запрещён")
+        return
+
+    if not log_storage:
+        await message.answer("📭 Логов пока нет")
+        return
+
+    # Берём последние 10 логов
+    last_logs = log_storage[-10:]
+    text = "📋 **Последние 10 логов:**\n\n"
+    text += "\n".join(last_logs)
+
+    # Если текст слишком длинный, отправляем файлом
+    if len(text) > 4000:
+        await message.answer_document(
+            types.BufferedInputFile(
+                "\n".join(log_storage[-50:]).encode(),
+                filename="logs.txt"
+            ),
+            caption="📋 Последние 50 логов"
+        )
+    else:
+        await message.answer(text)
+
+# ========== ОБРАБОТЧИК КНОПКИ "ЛОГИ" ==========
+@dp.callback_query(F.data == "show_logs")
+async def show_logs_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Доступ запрещён", show_alert=True)
+        return
+
+    if not log_storage:
+        await callback.message.edit_text("📭 Логов пока нет")
+        await callback.answer()
+        return
+
+    last_logs = log_storage[-10:]
+    text = "📋 **Последние 10 логов:**\n\n"
+    text += "\n".join(last_logs)
+
+    await callback.message.edit_text(text, reply_markup=main_menu())
+    await callback.answer()
 
 @dp.callback_query(F.data == "add_query")
 async def add_query_start(callback: types.CallbackQuery):
     chat_id = callback.from_user.id
     user_data[chat_id] = {"step": "keyword"}
-    await send_log(f"➕ Пользователь {chat_id} начал добавлять поиск")
+    add_log(f"➕ Пользователь {chat_id} начал добавлять поиск")
     await callback.message.edit_text("🔍 Введите ключевое слово (например, iPhone 14):")
     await callback.answer()
 
@@ -193,7 +248,6 @@ async def handle_steps(message: types.Message):
             max_price = int(text)
             data = user_data[chat_id]
 
-            # Сохраняем запрос в БД
             cursor.execute("""
                 INSERT INTO queries (chat_id, keyword, city, min_price, max_price, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -201,7 +255,7 @@ async def handle_steps(message: types.Message):
                   max_price if max_price > 0 else None, datetime.now().isoformat()))
             conn.commit()
 
-            await send_log(f"✅ Пользователь {chat_id} добавил поиск: {data['keyword']}")
+            add_log(f"✅ Пользователь {chat_id} добавил поиск: {data['keyword']}")
 
             del user_data[chat_id]
 
@@ -260,31 +314,30 @@ async def stop_query_confirm(callback: types.CallbackQuery):
     cursor.execute("UPDATE queries SET is_active = 0 WHERE id = ?", (q_id,))
     conn.commit()
 
-    await send_log(f"⏹ Пользователь {callback.from_user.id} остановил поиск ID {q_id}")
+    add_log(f"⏹ Пользователь {callback.from_user.id} остановил поиск ID {q_id}")
     await callback.message.edit_text("✅ Поиск остановлен.", reply_markup=main_menu())
     await callback.answer()
 
-# ----- ФОНОВЫЙ ПРОЦЕСС ПРОВЕРКИ (каждые 3-7 минут) -----
+# ========== ФОНОВЫЙ ПРОЦЕСС ==========
 async def check_avito_loop():
-    await send_log("🔄 Фоновый процесс запущен и работает")
+    add_log("🔄 Фоновый процесс запущен")
 
     while True:
         try:
-            await send_log("🔍 Начинаю проверку Авито...")
+            add_log("🔍 Начинаю проверку Авито...")
 
             cursor.execute("SELECT id, chat_id, keyword, city, min_price, max_price FROM queries WHERE is_active = 1")
             queries = cursor.fetchall()
-            await send_log(f"📊 Активных запросов: {len(queries)}")
+            add_log(f"📊 Активных запросов: {len(queries)}")
 
             for q in queries:
                 q_id, chat_id, keyword, city, min_price, max_price = q
-                await send_log(f"🔍 Проверяю: {keyword} в {city or 'России'}")
+                add_log(f"🔍 Проверяю: {keyword} в {city or 'России'}")
 
                 ads = parse_avito(keyword, city, min_price, max_price)
-                await send_log(f"📦 Найдено объявлений: {len(ads)}")
+                add_log(f"📦 Найдено объявлений: {len(ads)}")
 
                 for ad in ads:
-                    # Проверяем, не отправляли ли уже это объявление
                     cursor.execute("SELECT id FROM seen_ads WHERE ad_id = ?", (ad['id'],))
                     if cursor.fetchone():
                         continue
@@ -296,27 +349,25 @@ async def check_avito_loop():
                             await bot.send_photo(chat_id, ad['photo'], caption=text)
                         else:
                             await bot.send_message(chat_id, text)
-                        await send_log(f"✅ Отправлено пользователю {chat_id}: {ad['title'][:30]}")
+                        add_log(f"✅ Отправлено пользователю {chat_id}: {ad['title'][:30]}")
                     except Exception as e:
-                        await send_log(f"❌ Ошибка отправки: {e}")
+                        add_log(f"❌ Ошибка отправки: {e}")
 
-                    # Сохраняем в БД, чтобы больше не отправлять
                     cursor.execute("INSERT INTO seen_ads (ad_id, query_id, seen_at) VALUES (?, ?, ?)",
                                    (ad['id'], q_id, datetime.now().isoformat()))
                     conn.commit()
 
             wait_time = random.randint(180, 420)
-            await send_log(f"⏳ Следующая проверка через {wait_time // 60} минут")
+            add_log(f"⏳ Следующая проверка через {wait_time // 60} минут")
 
         except Exception as e:
-            await send_log(f"❌ Ошибка в фоновом процессе: {e}")
+            add_log(f"❌ Ошибка в фоновом процессе: {e}")
 
         await asyncio.sleep(random.randint(180, 420))
 
-# ----- ЗАПУСК БОТА -----
+# ========== ЗАПУСК ==========
 async def main():
-    await send_log("🚀 Бот запущен!")
-    await send_log("✅ База данных подключена")
+    add_log("🚀 Бот запущен!")
     asyncio.create_task(check_avito_loop())
     await dp.start_polling(bot)
 
