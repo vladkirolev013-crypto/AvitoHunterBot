@@ -17,6 +17,9 @@ from aiogram.fsm.context import FSMContext
 from bs4 import BeautifulSoup
 from fake_useragent import UserAgent
 from curl_cffi import requests as curl_requests
+from logging.handlers import RotatingFileHandler
+from collections import defaultdict
+import json
 
 # ============================================================
 # 1. ПЕРЕМЕННЫЕ ОКРУЖЕНИЯ
@@ -26,6 +29,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 CHECK_INTERVAL_MIN = int(os.getenv("CHECK_INTERVAL_MIN", "180"))
 CHECK_INTERVAL_MAX = int(os.getenv("CHECK_INTERVAL_MAX", "420"))
 MAX_QUERIES_PER_USER = int(os.getenv("MAX_QUERIES_PER_USER", "10"))
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "50"))  # Пакетная запись в БД
 
 if not TOKEN:
     raise ValueError("❌ TOKEN не задан!")
@@ -33,17 +37,25 @@ if not ADMIN_ID:
     raise ValueError("❌ ADMIN_ID не задан!")
 
 # ============================================================
-# 2. ЛОГИРОВАНИЕ
+# 2. ЛОГИРОВАНИЕ С РОТАЦИЕЙ
 # ============================================================
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler("avito_bot.log"),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+# Хендлер для файла с ротацией
+file_handler = RotatingFileHandler(
+    "avito_bot.log",
+    maxBytes=10_000_000,  # 10 МБ
+    backupCount=3
+)
+file_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+logger.addHandler(file_handler)
+
+# Хендлер для консоли
+console_handler = logging.StreamHandler(sys.stdout)
+console_handler.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+logger.addHandler(console_handler)
+
 logger.info("🚀 Бот запускается...")
 
 # ============================================================
@@ -53,21 +65,20 @@ bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 # ============================================================
-# 4. ЗАЩИТА И ПАРСИНГ (С КУКИСАМИ, КАПЧЕЙ И БЕСПЛАТНЫМИ ПРОКСИ)
+# 4. ЗАЩИТА И ПАРСИНГ (КЕШ + ОЧЕРЕДЬ + КУКИ)
 # ============================================================
 class AvitoParser:
     def __init__(self):
         self.ua = UserAgent()
         self.session = None
         self.cookies_file = "cookies.pkl"
-        self.proxy_list = []
-        self.current_proxy = None
-        self.last_proxy_check = None
+        self.cache = {}  # Кеш запросов
+        self.cache_ttl = 180  # 3 минуты
+        self.last_request_time = 0
+        self.min_request_interval = 5  # Минимальный интервал между запросами
         self.load_cookies()
-        self.update_proxy_list()
     
     def load_cookies(self):
-        """Загружает куки из файла"""
         try:
             with open(self.cookies_file, "rb") as f:
                 self.session = requests.Session()
@@ -78,34 +89,33 @@ class AvitoParser:
             logger.info("🆕 Новая сессия без куки")
     
     def save_cookies(self):
-        """Сохраняет куки в файл"""
         try:
             with open(self.cookies_file, "wb") as f:
                 pickle.dump(self.session.cookies, f)
-            logger.info("✅ Куки сохранены")
         except Exception as e:
             logger.error(f"❌ Ошибка сохранения куки: {e}")
     
-    def update_proxy_list(self):
-        """Собирает бесплатные прокси"""
-        try:
-            # Парсим бесплатные прокси (пример с сайта)
-            response = requests.get("https://free-proxy-list.net/", timeout=10)
-            soup = BeautifulSoup(response.text, "html.parser")
-            rows = soup.find("table", class_="table").find_all("tr")[1:]
-            self.proxy_list = []
-            for row in rows:
-                cols = row.find_all("td")
-                if len(cols) >= 8:
-                    ip = cols[0].text.strip()
-                    port = cols[1].text.strip()
-                    if cols[6].text.strip() == "yes":  # HTTPS
-                        self.proxy_list.append(f"http://{ip}:{port}")
-            self.last_proxy_check = datetime.now()
-            logger.info(f"🔄 Загружено {len(self.proxy_list)} прокси")
-        except Exception as e:
-            logger.error(f"❌ Ошибка загрузки прокси: {e}")
-            self.proxy_list = []
+    def get_cache_key(self, keyword, city, min_price, max_price):
+        return f"{keyword}|{city}|{min_price}|{max_price}"
+    
+    def get_from_cache(self, key):
+        if key in self.cache:
+            data, timestamp = self.cache[key]
+            if (datetime.now() - timestamp).seconds < self.cache_ttl:
+                return data
+        return None
+    
+    def set_cache(self, key, data):
+        self.cache[key] = (data, datetime.now())
+    
+    def wait_for_request(self):
+        """Очередь запросов — ждём минимум 5 секунд между запросами"""
+        current_time = time.time()
+        time_since_last = current_time - self.last_request_time
+        if time_since_last < self.min_request_interval:
+            wait_time = self.min_request_interval - time_since_last + random.uniform(0, 2)
+            time.sleep(wait_time)
+        self.last_request_time = time.time()
     
     def get_headers(self):
         return {
@@ -121,126 +131,46 @@ class AvitoParser:
             "Cache-Control": "max-age=0",
         }
     
-    def get_next_proxy(self):
-        """Возвращает следующий рабочий прокси"""
-        if not self.proxy_list:
-            self.update_proxy_list()
-            if not self.proxy_list:
-                return None
-        
-        # Берём случайный прокси из списка
-        proxy = random.choice(self.proxy_list)
-        self.current_proxy = proxy
-        return {"http": proxy, "https": proxy}
-    
-    def wait_before_request(self):
-        time.sleep(random.uniform(3, 8))
-    
     def parse_avito(self, keyword, city=None, min_price=None, max_price=None):
-        """Парсит Avito с защитой и переключением при капче"""
+        """Парсит Avito с кешированием и очередью"""
         try:
+            # Проверяем кеш
+            cache_key = self.get_cache_key(keyword, city, min_price, max_price)
+            cached_data = self.get_from_cache(cache_key)
+            if cached_data is not None:
+                logger.info(f"✅ Кеш: {keyword}")
+                return cached_data
+            
+            # Ждём перед запросом (очередь)
+            self.wait_for_request()
+            
             base_url = "https://www.avito.ru"
             if city and city not in ["Россия", "россия"]:
                 url = f"{base_url}/{city}?q={keyword}"
             else:
                 url = f"{base_url}/rossiya?q={keyword}"
-
+            
             if min_price and min_price > 0:
                 url += f"&p={min_price}"
             if max_price and max_price > 0:
                 url += f"&pmax={max_price}"
-
-            # Пробуем 3 разных способа парсинга
-            methods = [
-                self._parse_requests,
-                self._parse_curl,
-                self._parse_requests_with_proxy
-            ]
             
-            for method in methods:
-                try:
-                    result = method(url)
-                    if result is not None:
-                        return result
-                except Exception as e:
-                    logger.error(f"❌ Ошибка метода {method.__name__}: {e}")
-                    continue
-            
-            logger.error("❌ Все методы парсинга провалились")
-            return []
-            
-        except Exception as e:
-            logger.error(f"❌ Ошибка парсинга: {e}")
-            return []
-    
-    def _parse_requests(self, url):
-        """Метод 1: Обычный requests с кукисами"""
-        try:
-            self.wait_before_request()
-            response = self.session.get(url, headers=self.get_headers(), timeout=15)
+            response = self.session.get(url, headers=self.get_headers(), timeout=20)
             self.save_cookies()
             
             if "captcha" in response.text.lower() or "проверка" in response.text.lower():
-                logger.warning("⚠️ Капча (requests)")
-                return None
+                logger.warning(f"⚠️ Капча для {keyword}")
+                return []
             
-            return self._extract_items(response.text)
+            result = self._extract_items(response.text)
+            self.set_cache(cache_key, result)
+            return result
+            
         except Exception as e:
-            logger.error(f"❌ Ошибка requests: {e}")
-            return None
-    
-    def _parse_curl(self, url):
-        """Метод 2: curl_cffi (имитирует реальный браузер)"""
-        try:
-            self.wait_before_request()
-            response = curl_requests.get(
-                url,
-                headers=self.get_headers(),
-                timeout=15,
-                impersonate="chrome110"
-            )
-            
-            if "captcha" in response.text.lower() or "проверка" in response.text.lower():
-                logger.warning("⚠️ Капча (curl)")
-                return None
-            
-            return self._extract_items(response.text)
-        except Exception as e:
-            logger.error(f"❌ Ошибка curl: {e}")
-            return None
-    
-    def _parse_requests_with_proxy(self, url):
-        """Метод 3: requests с бесплатным прокси"""
-        try:
-            proxy = self.get_next_proxy()
-            if not proxy:
-                return None
-            
-            self.wait_before_request()
-            response = self.session.get(
-                url,
-                headers=self.get_headers(),
-                proxies=proxy,
-                timeout=20
-            )
-            
-            if "captcha" in response.text.lower() or "проверка" in response.text.lower():
-                logger.warning(f"⚠️ Капча (прокси) — меняем прокси")
-                # Удаляем нерабочий прокси из списка
-                if self.current_proxy in self.proxy_list:
-                    self.proxy_list.remove(self.current_proxy)
-                return None
-            
-            self.save_cookies()
-            return self._extract_items(response.text)
-        except Exception as e:
-            logger.error(f"❌ Ошибка с прокси: {e}")
-            if self.current_proxy in self.proxy_list:
-                self.proxy_list.remove(self.current_proxy)
-            return None
+            logger.error(f"❌ Ошибка парсинга {keyword}: {e}")
+            return []
     
     def _extract_items(self, html):
-        """Извлекает объявления из HTML"""
         try:
             soup = BeautifulSoup(html, "html.parser")
             items = soup.find_all("div", class_="iva-item-content")
@@ -276,36 +206,19 @@ class AvitoParser:
             logger.error(f"❌ Ошибка парсинга HTML: {e}")
             return []
 
-    def parse_ad_description(self, url):
-        """Парсит описание объявления"""
-        try:
-            self.wait_before_request()
-            response = self.session.get(url, headers=self.get_headers(), timeout=15)
-            soup = BeautifulSoup(response.text, "html.parser")
-            
-            desc_tag = soup.find("div", class_="item-description")
-            if not desc_tag:
-                desc_tag = soup.find("div", {"data-marker": "item-view/item-description"})
-            
-            if desc_tag:
-                return desc_tag.get_text(strip=True)[:1000]
-            return ""
-        except Exception as e:
-            logger.error(f"❌ Ошибка описания: {e}")
-            return ""
-
 parser = AvitoParser()
 
 # ============================================================
-# 5. БАЗА ДАННЫХ (СОХРАНЕНИЕ ВСЕХ ПОДПИСЧИКОВ)
+# 5. БАЗА ДАННЫХ (С ПАКЕТНОЙ ЗАПИСЬЮ)
 # ============================================================
 class Database:
     def __init__(self):
         self.conn = None
         self.cursor = None
+        self.pending_ads = []
         self.connect()
         self.init_tables()
-
+    
     def connect(self):
         try:
             self.conn = sqlite3.connect("avito_bot.db", check_same_thread=False)
@@ -315,10 +228,9 @@ class Database:
             logger.error(f"❌ Ошибка БД: {e}")
             time.sleep(5)
             self.connect()
-
+    
     def init_tables(self):
         try:
-            # Таблица пользователей
             self.cursor.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -331,7 +243,6 @@ class Database:
             )
             """)
             
-            # Таблица запросов (подписчиков с их настройками)
             self.cursor.execute("""
             CREATE TABLE IF NOT EXISTS queries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -350,7 +261,6 @@ class Database:
             )
             """)
             
-            # Таблица просмотренных объявлений
             self.cursor.execute("""
             CREATE TABLE IF NOT EXISTS seen_ads (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -368,8 +278,7 @@ class Database:
             logger.info("✅ Таблицы БД созданы")
         except Exception as e:
             logger.error(f"❌ Ошибка создания таблиц: {e}")
-
-    # ===== ПОЛЬЗОВАТЕЛИ =====
+    
     def add_user(self, chat_id, username, full_name):
         try:
             self.cursor.execute(
@@ -379,22 +288,6 @@ class Database:
             self.conn.commit()
         except Exception as e:
             logger.error(f"❌ Ошибка добавления пользователя: {e}")
-    
-    def get_user(self, chat_id):
-        try:
-            self.cursor.execute("SELECT * FROM users WHERE chat_id = ?", (chat_id,))
-            return self.cursor.fetchone()
-        except Exception as e:
-            logger.error(f"❌ Ошибка получения пользователя: {e}")
-            return None
-    
-    def get_all_users(self):
-        try:
-            self.cursor.execute("SELECT chat_id, username FROM users")
-            return self.cursor.fetchall()
-        except Exception as e:
-            logger.error(f"❌ Ошибка получения всех пользователей: {e}")
-            return []
     
     def get_user_subscription(self, chat_id):
         try:
@@ -416,8 +309,7 @@ class Database:
         except Exception as e:
             logger.error(f"❌ Ошибка установки подписки: {e}")
             return None
-
-    # ===== ЗАПРОСЫ (сохраняются все подписчики) =====
+    
     def get_user_queries(self, chat_id):
         try:
             self.cursor.execute(
@@ -477,18 +369,19 @@ class Database:
             self.conn.commit()
         except Exception as e:
             logger.error(f"❌ Ошибка обновления: {e}")
-
-    # ===== ПРОСМОТРЕННЫЕ ОБЪЯВЛЕНИЯ =====
-    def add_seen_ad(self, ad_id, query_id, price, title, description=""):
+    
+    def add_seen_ad_batch(self, ad_list):
+        """Пакетная запись объявлений в БД"""
         try:
-            self.cursor.execute(
-                "INSERT OR IGNORE INTO seen_ads (ad_id, query_id, seen_at, price, title, description) VALUES (?, ?, ?, ?, ?, ?)",
-                (ad_id, query_id, datetime.now().isoformat(), price, title, description[:500] if description else "")
-            )
+            for ad in ad_list:
+                self.cursor.execute(
+                    "INSERT OR IGNORE INTO seen_ads (ad_id, query_id, seen_at, price, title, description) VALUES (?, ?, ?, ?, ?, ?)",
+                    (ad['ad_id'], ad['query_id'], datetime.now().isoformat(), ad['price'], ad['title'], ad.get('description', '')[:500])
+                )
             self.conn.commit()
             return True
         except Exception as e:
-            logger.error(f"❌ Ошибка сохранения: {e}")
+            logger.error(f"❌ Ошибка пакетной записи: {e}")
             return False
     
     def is_ad_seen(self, ad_id):
@@ -756,13 +649,9 @@ async def stop_query(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "stats")
 async def show_stats(callback: types.CallbackQuery):
     try:
-        users = db.get_all_users()
         queries = db.get_all_active_queries()
-        text = (
-            f"📊 **Статистика**\n\n"
-            f"👥 Пользователей: {len(users)}\n"
-            f"🔍 Активных поисков: {len(queries)}"
-        )
+        text = f"📊 **Статистика**\n\n"
+        text += f"🔍 Активных поисков: {len(queries)}\n"
         try:
             await callback.message.edit_text(text, reply_markup=main_menu())
         except:
@@ -821,66 +710,68 @@ async def back_to_menu(callback: types.CallbackQuery):
     await callback.answer()
 
 # ============================================================
-# 10. ФОНОВЫЙ ПРОЦЕСС (СОХРАНЯЕТ ПОДПИСЧИКОВ)
+# 10. ФОНОВЫЙ ПРОЦЕСС (С ОЧЕРЕДЬЮ И ПАКЕТНОЙ ЗАПИСЬЮ)
 # ============================================================
 async def check_avito_loop():
     logger.info("🔄 Фоновый процесс запущен")
     last_cleanup = datetime.now()
-    last_proxy_update = datetime.now()
-
+    last_cache_clean = datetime.now()
+    
     while True:
         try:
-            # Обновляем прокси раз в час
-            if (datetime.now() - last_proxy_update).seconds >= 3600:
-                parser.update_proxy_list()
-                last_proxy_update = datetime.now()
-
             # Удаляем старые объявления раз в сутки
             if (datetime.now() - last_cleanup).days >= 1:
                 db.delete_old_seen_ads(30)
                 last_cleanup = datetime.now()
-
-            # Получаем все активные запросы всех пользователей
+            
+            # Чистим кеш раз в час
+            if (datetime.now() - last_cache_clean).seconds >= 3600:
+                parser.cache = {}
+                last_cache_clean = datetime.now()
+            
             queries = db.get_all_active_queries()
             
             if not queries:
                 logger.info("⏳ Нет активных запросов")
                 await asyncio.sleep(60)
                 continue
-
-            logger.info(f"🔍 Проверяем {len(queries)} запросов...")
-
+            
+            logger.info(f"🔍 Начинаем проверку {len(queries)} запросов с очередью...")
+            
+            batch_ads = []
+            
             for q in queries:
                 try:
                     q_id, chat_id, keyword, city, min_price, max_price, must_words = q
-
+                    
                     # Проверка подписки
                     sub = db.get_user_subscription(chat_id)
                     if not sub or sub < datetime.now():
                         db.deactivate_query(q_id)
                         continue
-
-                    # Парсинг
+                    
+                    # Парсим с кешем и очередью
                     ads = parser.parse_avito(keyword, city, min_price, max_price)
                     found_count = 0
-
+                    
                     for ad in ads:
                         try:
                             if db.is_ad_seen(ad['id']):
                                 continue
-
+                            
                             if must_words:
-                                description = parser.parse_ad_description(ad['link'])
+                                description = parse_ad_description(ad['link'])
                                 if not check_filters(description, must_words):
                                     continue
                             else:
                                 description = ""
-
+                            
+                            # Отправляем пользователю
                             text = f"🔔 **НОВОЕ ОБЪЯВЛЕНИЕ!**\n\n"
                             text += f"📌 **{ad['title']}**\n"
                             text += f"💰 {ad['price_text']}\n"
                             text += f"🔗 [Ссылка]({ad['link']})"
-
+                            
                             try:
                                 if ad['photo']:
                                     await bot.send_photo(chat_id, ad['photo'], caption=text)
@@ -889,24 +780,64 @@ async def check_avito_loop():
                                 found_count += 1
                             except Exception as e:
                                 logger.error(f"❌ Отправка {chat_id}: {e}")
-
-                            db.add_seen_ad(ad['id'], q_id, ad['price'], ad['title'], description)
+                            
+                            # Добавляем в пакетную запись
+                            batch_ads.append({
+                                'ad_id': ad['id'],
+                                'query_id': q_id,
+                                'price': ad['price'],
+                                'title': ad['title'],
+                                'description': description
+                            })
+                            
+                            # Если накопилось BATCH_SIZE — записываем пачкой
+                            if len(batch_ads) >= BATCH_SIZE:
+                                db.add_seen_ad_batch(batch_ads)
+                                batch_ads = []
+                                logger.info(f"✅ Записано {BATCH_SIZE} объявлений")
+                            
                         except Exception as e:
                             logger.error(f"❌ Обработка объявления: {e}")
                             continue
-
+                    
                     db.update_query_stats(q_id, found_count)
+                    
+                    # Очередь: ждём 5-15 секунд между запросами
+                    wait_time = random.uniform(5, 15)
+                    logger.info(f"⏳ Пауза {wait_time:.1f} сек перед следующим запросом")
+                    await asyncio.sleep(wait_time)
+                    
                 except Exception as e:
-                    logger.error(f"❌ Обработка запроса: {e}")
+                    logger.error(f"❌ Обработка запроса {q}: {e}")
                     continue
-
-            wait_time = random.randint(CHECK_INTERVAL_MIN, CHECK_INTERVAL_MAX)
-            logger.info(f"⏳ Следующая проверка через {wait_time//60} минут")
-            await asyncio.sleep(wait_time)
-
+            
+            # Записываем остатки пачки
+            if batch_ads:
+                db.add_seen_ad_batch(batch_ads)
+                logger.info(f"✅ Записано {len(batch_ads)} объявлений (остаток)")
+            
+            wait_cycle = random.randint(CHECK_INTERVAL_MIN, CHECK_INTERVAL_MAX)
+            logger.info(f"⏳ Цикл завершён. Следующий через {wait_cycle//60} минут")
+            await asyncio.sleep(wait_cycle)
+            
         except Exception as e:
             logger.error(f"❌ Фоновый процесс: {e}")
             await asyncio.sleep(300)
+
+def parse_ad_description(url):
+    """Парсит описание объявления"""
+    try:
+        response = requests.get(url, headers=parser.get_headers(), timeout=15)
+        soup = BeautifulSoup(response.text, "html.parser")
+        desc_tag = soup.find("div", class_="item-description")
+        if not desc_tag:
+            desc_tag = soup.find("div", {"data-marker": "item-view/item-description"})
+        if desc_tag:
+            return desc_tag.get_text(strip=True)[:1000]
+        return ""
+    except Exception as e:
+        logger.error(f"❌ Ошибка описания: {e}")
+        return ""
 
 def check_filters(description, must_words):
     if not must_words:
