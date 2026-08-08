@@ -12,8 +12,8 @@ from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.fsm import State, StatesGroup
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup  # <--- ИСПРАВЛЕНО
 from bs4 import BeautifulSoup
 from fake_useragent import UserAgent
 from curl_cffi import requests as curl_requests
@@ -436,22 +436,18 @@ def main_menu():
         [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
         [InlineKeyboardButton(text="❓ Помощь", callback_data="help")],
     ]
-    # Кнопки только для админа
     if ADMIN_ID == 8746212340:
         buttons.append([InlineKeyboardButton(text="➕ Добавить подписчика", callback_data="add_subscriber")])
         buttons.append([InlineKeyboardButton(text="📋 Логи", callback_data="show_logs")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 # ============================================================
-# 7. FSM ДЛЯ ДОБАВЛЕНИЯ ПОДПИСЧИКА
+# 7. FSM
 # ============================================================
 class AddSubscriberStates(StatesGroup):
     user_id = State()
     days = State()
 
-# ============================================================
-# 8. ОБРАБОТЧИКИ КОМАНД
-# ============================================================
 class AddQueryStates(StatesGroup):
     keyword = State()
     city = State()
@@ -460,6 +456,9 @@ class AddQueryStates(StatesGroup):
     max_price = State()
     must_words = State()
 
+# ============================================================
+# 8. ОБРАБОТЧИКИ КОМАНД
+# ============================================================
 @dp.message(Command("start"))
 async def start(message: types.Message):
     try:
@@ -512,7 +511,7 @@ async def status(message: types.Message):
         logger.error(f"❌ status: {e}")
 
 # ============================================================
-# 9. ОБРАБОТЧИК ДОБАВЛЕНИЯ ПОДПИСЧИКА (КНОПКА)
+# 9. ДОБАВЛЕНИЕ ПОДПИСЧИКА (КНОПКА)
 # ============================================================
 @dp.callback_query(F.data == "add_subscriber")
 async def add_subscriber_start(callback: types.CallbackQuery, state: FSMContext):
@@ -532,48 +531,45 @@ async def add_subscriber_start(callback: types.CallbackQuery, state: FSMContext)
 async def process_subscriber_id(message: types.Message, state: FSMContext):
     try:
         user_input = message.text.strip()
-        
-        # Если это @username
         if user_input.startswith("@"):
             username = user_input[1:]
             user_data = db.get_user_by_username(username)
             if not user_data:
-                await message.answer("❌ Пользователь с таким username не найден в базе.\nОн должен хотя бы раз запустить бота командой /start")
+                await message.answer("❌ Пользователь с таким username не найден.")
                 return
             chat_id = user_data[0]
         else:
             try:
                 chat_id = int(user_input)
             except:
-                await message.answer("❌ Введите число (ID) или @username")
+                await message.answer("❌ Введите число или @username")
                 return
         
-        # Проверяем, есть ли пользователь в базе
         user = db.get_user(chat_id)
         if not user:
-            await message.answer(f"❌ Пользователь с ID {chat_id} не найден в базе.\nОн должен хотя бы раз запустить бота")
+            await message.answer(f"❌ Пользователь с ID {chat_id} не найден.")
             return
         
         await state.update_data(chat_id=chat_id)
         await state.set_state(AddSubscriberStates.days)
-        await message.answer(f"👤 Найден пользователь: {user[2] or user[3] or 'Unknown'}\n\n📅 Введите количество дней подписки (например, 30)")
+        await message.answer(f"👤 Найден: {user[2] or user[3] or 'Unknown'}\n\n📅 Введите количество дней")
         
     except Exception as e:
         logger.error(f"❌ add_subscriber_id: {e}")
-        await message.answer("❌ Ошибка. Попробуйте ещё раз")
+        await message.answer("❌ Ошибка")
 
 @dp.message(AddSubscriberStates.days)
 async def process_subscriber_days(message: types.Message, state: FSMContext):
     try:
         days = int(message.text.strip())
         if days <= 0:
-            await message.answer("❌ Введите положительное число дней")
+            await message.answer("❌ Введите положительное число")
             return
         
         data = await state.get_data()
         chat_id = data['chat_id']
-        
         new_date = db.set_subscription(chat_id, days)
+        
         if new_date:
             await state.clear()
             await message.answer(
@@ -591,16 +587,13 @@ async def process_subscriber_days(message: types.Message, state: FSMContext):
             except:
                 pass
         else:
-            await message.answer("❌ Ошибка активации подписки")
+            await message.answer("❌ Ошибка активации")
             
     except ValueError:
         await message.answer("❌ Введите число!")
-    except Exception as e:
-        logger.error(f"❌ add_subscriber_days: {e}")
-        await message.answer("❌ Ошибка")
 
 # ============================================================
-# 10. ОБРАБОТЧИК ДЛЯ КНОПКИ "ЗДОРОВЬЕ БОТА"
+# 10. ЗДОРОВЬЕ БОТА (КНОПКА)
 # ============================================================
 @dp.callback_query(F.data == "health")
 async def health_button(callback: types.CallbackQuery):
@@ -614,9 +607,9 @@ async def health_button(callback: types.CallbackQuery):
         text += f"🔍 Активных поисков: {total_queries}\n"
         text += f"💾 Размер БД: {db_size:.2f} МБ\n"
         text += f"🗄 Кеш запросов: {cache_size}\n"
-        text += f"📨 Всего запросов к Avito: {parser.total_requests}\n"
+        text += f"📨 Всего запросов: {parser.total_requests}\n"
         text += f"❌ Ошибок: {parser.total_errors}\n"
-        text += f"🧠 Память: {mem.used//(1024**2)}/{mem.total//(1024**2)} МБ ({mem.percent}%)\n"
+        text += f"🧠 Память: {mem.used//(1024**2)}/{mem.total//(1024**2)} МБ ({mem.percent}%)"
         
         try:
             await callback.message.edit_text(text, reply_markup=main_menu())
@@ -625,7 +618,7 @@ async def health_button(callback: types.CallbackQuery):
             
     except Exception as e:
         logger.error(f"❌ health: {e}")
-        await callback.answer("❌ Ошибка получения статистики", show_alert=True)
+        await callback.answer("❌ Ошибка", show_alert=True)
     await callback.answer()
 
 # ============================================================
@@ -644,7 +637,7 @@ async def add_query_start(callback: types.CallbackQuery, state: FSMContext):
         await state.clear()
         await state.set_state(AddQueryStates.keyword)
         try:
-            await callback.message.edit_text("🔍 **Что ищем?** (например: iPhone 14, квартира, авто)")
+            await callback.message.edit_text("🔍 **Что ищем?**")
         except:
             await callback.message.answer("🔍 **Что ищем?**")
         await callback.answer()
@@ -670,7 +663,7 @@ async def process_city(message: types.Message, state: FSMContext):
         city = None if message.text.lower() == "пропустить" else message.text.strip()
         await state.update_data(city=city)
         await state.set_state(AddQueryStates.region)
-        await message.answer("📍 **Область/Регион** (или 'пропустить')")
+        await message.answer("📍 **Область** (или 'пропустить')")
     except Exception as e:
         logger.error(f"❌ city: {e}")
         await state.clear()
@@ -781,15 +774,9 @@ async def stop_query_start(callback: types.CallbackQuery):
         buttons = [[InlineKeyboardButton(text=f"⏹ {q[1]} (ID: {q[0]})", callback_data=f"stop_{q[0]}")] for q in active]
         buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back_menu")])
         try:
-            await callback.message.edit_text(
-                "Выберите поиск:",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
-            )
+            await callback.message.edit_text("Выберите поиск:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
         except:
-            await callback.message.answer(
-                "Выберите поиск:",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
-            )
+            await callback.message.answer("Выберите поиск:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
     except Exception as e:
         logger.error(f"❌ stop_query: {e}")
     await callback.answer()
@@ -811,10 +798,7 @@ async def stop_query(callback: types.CallbackQuery):
 async def show_stats(callback: types.CallbackQuery):
     try:
         queries = db.get_all_active_queries()
-        text = f"📊 **Статистика**\n\n"
-        text += f"🔍 Активных поисков: {len(queries)}\n"
-        text += f"🗄 Кеш запросов: {len(parser.cache)}\n"
-        text += f"❌ Ошибок: {parser.total_errors}"
+        text = f"📊 **Статистика**\n\n🔍 Активных поисков: {len(queries)}\n🗄 Кеш: {len(parser.cache)}\n❌ Ошибок: {parser.total_errors}"
         try:
             await callback.message.edit_text(text, reply_markup=main_menu())
         except:
@@ -834,9 +818,7 @@ async def show_help(callback: types.CallbackQuery):
             "4️⃣ Введи **область** или 'пропустить'\n"
             "5️⃣ Введи **цены** или 0\n"
             "6️⃣ Введи **нужные слова** через запятую\n\n"
-            "Команды:\n"
-            "/start — Главное меню\n"
-            "/status — Статус подписки",
+            "/start — Главное меню\n/status — Статус подписки",
             reply_markup=main_menu()
         )
     except Exception as e:
@@ -895,19 +877,16 @@ async def check_avito_loop():
                 logger.info("🗄 Кеш очищен")
             
             queries = db.get_all_active_queries()
-            
             if not queries:
                 await asyncio.sleep(60)
                 continue
             
             logger.info(f"🔍 Проверяем {len(queries)} запросов...")
-            
             batch_ads = []
             
             for q in queries:
                 try:
                     q_id, chat_id, keyword, city, region, min_price, max_price, must_words = q
-                    
                     sub = db.get_user_subscription(chat_id)
                     if not sub or sub < datetime.now():
                         db.deactivate_query(q_id)
@@ -928,10 +907,7 @@ async def check_avito_loop():
                             else:
                                 description = ""
                             
-                            text = f"🔔 **НОВОЕ ОБЪЯВЛЕНИЕ!**\n\n"
-                            text += f"📌 **{ad['title']}**\n"
-                            text += f"💰 {ad['price_text']}\n"
-                            text += f"🔗 [Ссылка]({ad['link']})"
+                            text = f"🔔 **НОВОЕ ОБЪЯВЛЕНИЕ!**\n\n📌 **{ad['title']}**\n💰 {ad['price_text']}\n🔗 [Ссылка]({ad['link']})"
                             
                             try:
                                 if ad['photo']:
@@ -959,9 +935,7 @@ async def check_avito_loop():
                             continue
                     
                     db.update_query_stats(q_id, found_count)
-                    
-                    wait_time = random.uniform(5, 15)
-                    await asyncio.sleep(wait_time)
+                    await asyncio.sleep(random.uniform(5, 15))
                     
                 except Exception as e:
                     logger.error(f"❌ Обработка запроса: {e}")
