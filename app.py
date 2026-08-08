@@ -13,10 +13,9 @@ from aiogram import Bot, Dispatcher, types, F
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup  # <--- ИСПРАВЛЕНО
+from aiogram.fsm.state import State, StatesGroup
 from bs4 import BeautifulSoup
 from fake_useragent import UserAgent
-from curl_cffi import requests as curl_requests
 from logging.handlers import RotatingFileHandler
 import json
 import psutil
@@ -170,21 +169,25 @@ class AvitoParser:
             return []
     
     def _extract_items(self, html):
+        """Извлекает объявления из HTML с актуальными классами Avito (август 2026)"""
         try:
             soup = BeautifulSoup(html, "html.parser")
-            items = soup.find_all("div", class_="iva-item-content")
+            items = soup.find_all("div", class_="iva-item-body")
             result = []
+            
             for item in items[:5]:
                 try:
-                    title_tag = item.find("a", class_="iva-item-title")
-                    price_tag = item.find("span", class_="price-text")
-                    link_tag = item.find("a", class_="iva-item-title")
+                    title_tag = item.find("a", class_="title-root")
+                    price_tag = item.find("span", class_="price-root")
+                    link_tag = item.find("a", class_="link-root")
                     photo_tag = item.find("img", class_="photo-image")
                     ad_id = item.get("data-item-id")
+                    
                     if title_tag and price_tag and link_tag:
                         price_text = price_tag.get_text(strip=True)
                         price_digits = ''.join(filter(str.isdigit, price_text))
                         price = int(price_digits) if price_digits else 0
+                        
                         result.append({
                             "id": ad_id or hashlib.md5(link_tag.get("href", "").encode()).hexdigest(),
                             "title": title_tag.get_text(strip=True)[:200],
@@ -193,10 +196,13 @@ class AvitoParser:
                             "link": "https://avito.ru" + link_tag.get("href", ""),
                             "photo": photo_tag.get("src") if photo_tag else None,
                         })
-                except:
+                except Exception as e:
+                    logger.error(f"❌ Ошибка извлечения: {e}")
                     continue
+            
             return result
-        except:
+        except Exception as e:
+            logger.error(f"❌ Ошибка парсинга HTML: {e}")
             return []
     
     def parse_ad_description(self, url):
@@ -425,20 +431,24 @@ class Database:
 db = Database()
 
 # ============================================================
-# 6. КЛАВИАТУРЫ
+# 6. КЛАВИАТУРЫ (РАЗДЕЛЕНИЕ: АДМИН / ПОЛЬЗОВАТЕЛИ)
 # ============================================================
-def main_menu():
+def main_menu(chat_id=None):
+    """Главное меню. Если chat_id = ADMIN_ID — показывает админские кнопки"""
     buttons = [
         [InlineKeyboardButton(text="➕ Добавить поиск", callback_data="add_query")],
         [InlineKeyboardButton(text="📋 Мои поиски", callback_data="my_queries")],
         [InlineKeyboardButton(text="⏹ Остановить поиск", callback_data="stop_query")],
-        [InlineKeyboardButton(text="🏥 Здоровье бота", callback_data="health")],
         [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
         [InlineKeyboardButton(text="❓ Помощь", callback_data="help")],
     ]
-    if ADMIN_ID == 8746212340:
+    
+    # Кнопка "Здоровье бота" — только для админа
+    if chat_id == ADMIN_ID:
+        buttons.append([InlineKeyboardButton(text="🏥 Здоровье бота", callback_data="health")])
         buttons.append([InlineKeyboardButton(text="➕ Добавить подписчика", callback_data="add_subscriber")])
         buttons.append([InlineKeyboardButton(text="📋 Логи", callback_data="show_logs")])
+    
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 # ============================================================
@@ -472,9 +482,9 @@ async def start(message: types.Message):
         await message.answer(
             f"🚀 **AvitoHunterBot**\n\n"
             f"📌 Подписка: {sub_text}\n\n"
-            f"➕ Добавь поиск и получай новые объявления с фильтрацией.\n"
-            f"🏥 Нажми 'Здоровье бота' для проверки состояния.",
-            reply_markup=main_menu()
+            f"➕ Добавь поиск и получай новые объявления с фильтрацией.\n\n"
+            f"📋 Команды: /start — меню, /status — подписка",
+            reply_markup=main_menu(message.chat.id)
         )
     except Exception as e:
         logger.error(f"❌ start: {e}")
@@ -511,7 +521,7 @@ async def status(message: types.Message):
         logger.error(f"❌ status: {e}")
 
 # ============================================================
-# 9. ДОБАВЛЕНИЕ ПОДПИСЧИКА (КНОПКА)
+# 9. ДОБАВЛЕНИЕ ПОДПИСЧИКА (ТОЛЬКО АДМИН)
 # ============================================================
 @dp.callback_query(F.data == "add_subscriber")
 async def add_subscriber_start(callback: types.CallbackQuery, state: FSMContext):
@@ -523,7 +533,8 @@ async def add_subscriber_start(callback: types.CallbackQuery, state: FSMContext)
     await callback.message.edit_text(
         "👤 **Добавление подписчика**\n\n"
         "Введите Telegram ID пользователя (число) или его @username.\n\n"
-        "Пример: `123456789` или `@ivanov`"
+        "Пример: `123456789` или `@ivanov`",
+        reply_markup=main_menu(callback.from_user.id)
     )
     await callback.answer()
 
@@ -577,7 +588,7 @@ async def process_subscriber_days(message: types.Message, state: FSMContext):
                 f"👤 Пользователь: {chat_id}\n"
                 f"📅 Дней: {days}\n"
                 f"📆 Активна до: {new_date.strftime('%d.%m.%Y')}",
-                reply_markup=main_menu()
+                reply_markup=main_menu(message.from_user.id)
             )
             try:
                 await bot.send_message(
@@ -593,10 +604,14 @@ async def process_subscriber_days(message: types.Message, state: FSMContext):
         await message.answer("❌ Введите число!")
 
 # ============================================================
-# 10. ЗДОРОВЬЕ БОТА (КНОПКА)
+# 10. ЗДОРОВЬЕ БОТА (ТОЛЬКО АДМИН)
 # ============================================================
 @dp.callback_query(F.data == "health")
 async def health_button(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("⛔ Доступ запрещён", show_alert=True)
+        return
+    
     try:
         total_queries = len(db.get_all_active_queries())
         db_size = db.get_db_size()
@@ -612,9 +627,9 @@ async def health_button(callback: types.CallbackQuery):
         text += f"🧠 Память: {mem.used//(1024**2)}/{mem.total//(1024**2)} МБ ({mem.percent}%)"
         
         try:
-            await callback.message.edit_text(text, reply_markup=main_menu())
+            await callback.message.edit_text(text, reply_markup=main_menu(callback.from_user.id))
         except:
-            await callback.message.answer(text, reply_markup=main_menu())
+            await callback.message.answer(text, reply_markup=main_menu(callback.from_user.id))
             
     except Exception as e:
         logger.error(f"❌ health: {e}")
@@ -622,7 +637,7 @@ async def health_button(callback: types.CallbackQuery):
     await callback.answer()
 
 # ============================================================
-# 11. ОСТАЛЬНЫЕ ОБРАБОТЧИКИ
+# 11. ДОБАВЛЕНИЕ ПОИСКА
 # ============================================================
 @dp.callback_query(F.data == "add_query")
 async def add_query_start(callback: types.CallbackQuery, state: FSMContext):
@@ -729,20 +744,23 @@ async def process_must_words(message: types.Message, state: FSMContext):
                 f"📍 {location}\n"
                 f"💰 {data.get('min_price') or '0'} - {data.get('max_price') or '∞'}\n"
                 f"{filter_text}",
-                reply_markup=main_menu()
+                reply_markup=main_menu(message.chat.id)
             )
         else:
-            await message.answer("❌ Ошибка сохранения", reply_markup=main_menu())
+            await message.answer("❌ Ошибка сохранения", reply_markup=main_menu(message.chat.id))
     except Exception as e:
         logger.error(f"❌ must_words: {e}")
         await state.clear()
 
+# ============================================================
+# 12. ОСТАЛЬНЫЕ ОБРАБОТЧИКИ
+# ============================================================
 @dp.callback_query(F.data == "my_queries")
 async def show_queries(callback: types.CallbackQuery):
     try:
         queries = db.get_user_queries(callback.from_user.id)
         if not queries:
-            await callback.message.edit_text("📭 Нет поисков", reply_markup=main_menu())
+            await callback.message.edit_text("📭 Нет поисков", reply_markup=main_menu(callback.from_user.id))
             await callback.answer()
             return
         text = "📋 **Ваши поиски:**\n\n"
@@ -754,13 +772,13 @@ async def show_queries(callback: types.CallbackQuery):
             text += f"   📍 {location} | 💰 {q[4] or '0'} - {q[5] or '∞'}\n"
             text += f"   {filter_text}\n"
             text += f"   Проверок: {q[9]} | Найдено: {q[10]}\n\n"
-        await callback.message.edit_text(text, reply_markup=main_menu())
+        await callback.message.edit_text(text, reply_markup=main_menu(callback.from_user.id))
     except Exception as e:
         logger.error(f"❌ my_queries: {e}")
         try:
-            await callback.message.edit_text("📭 Нет поисков", reply_markup=main_menu())
+            await callback.message.edit_text("📭 Нет поисков", reply_markup=main_menu(callback.from_user.id))
         except:
-            await callback.message.answer("📭 Нет поисков", reply_markup=main_menu())
+            await callback.message.answer("📭 Нет поисков", reply_markup=main_menu(callback.from_user.id))
     await callback.answer()
 
 @dp.callback_query(F.data == "stop_query")
@@ -774,9 +792,15 @@ async def stop_query_start(callback: types.CallbackQuery):
         buttons = [[InlineKeyboardButton(text=f"⏹ {q[1]} (ID: {q[0]})", callback_data=f"stop_{q[0]}")] for q in active]
         buttons.append([InlineKeyboardButton(text="🔙 Назад", callback_data="back_menu")])
         try:
-            await callback.message.edit_text("Выберите поиск:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+            await callback.message.edit_text(
+                "Выберите поиск:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+            )
         except:
-            await callback.message.answer("Выберите поиск:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+            await callback.message.answer(
+                "Выберите поиск:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+            )
     except Exception as e:
         logger.error(f"❌ stop_query: {e}")
     await callback.answer()
@@ -787,9 +811,9 @@ async def stop_query(callback: types.CallbackQuery):
         q_id = int(callback.data.split("_")[1])
         db.deactivate_query(q_id)
         try:
-            await callback.message.edit_text("✅ Остановлен", reply_markup=main_menu())
+            await callback.message.edit_text("✅ Остановлен", reply_markup=main_menu(callback.from_user.id))
         except:
-            await callback.message.answer("✅ Остановлен", reply_markup=main_menu())
+            await callback.message.answer("✅ Остановлен", reply_markup=main_menu(callback.from_user.id))
     except Exception as e:
         logger.error(f"❌ stop: {e}")
     await callback.answer()
@@ -800,9 +824,9 @@ async def show_stats(callback: types.CallbackQuery):
         queries = db.get_all_active_queries()
         text = f"📊 **Статистика**\n\n🔍 Активных поисков: {len(queries)}\n🗄 Кеш: {len(parser.cache)}\n❌ Ошибок: {parser.total_errors}"
         try:
-            await callback.message.edit_text(text, reply_markup=main_menu())
+            await callback.message.edit_text(text, reply_markup=main_menu(callback.from_user.id))
         except:
-            await callback.message.answer(text, reply_markup=main_menu())
+            await callback.message.answer(text, reply_markup=main_menu(callback.from_user.id))
     except Exception as e:
         logger.error(f"❌ stats: {e}")
     await callback.answer()
@@ -818,8 +842,10 @@ async def show_help(callback: types.CallbackQuery):
             "4️⃣ Введи **область** или 'пропустить'\n"
             "5️⃣ Введи **цены** или 0\n"
             "6️⃣ Введи **нужные слова** через запятую\n\n"
-            "/start — Главное меню\n/status — Статус подписки",
-            reply_markup=main_menu()
+            "Команды:\n"
+            "/start — Главное меню\n"
+            "/status — Статус подписки",
+            reply_markup=main_menu(callback.from_user.id)
         )
     except Exception as e:
         logger.error(f"❌ help: {e}")
@@ -835,30 +861,30 @@ async def show_logs(callback: types.CallbackQuery):
             lines = f.readlines()
             text = "📋 **Последние 10 логов:**\n\n" + "".join(lines[-10:])
             try:
-                await callback.message.edit_text(text, reply_markup=main_menu())
+                await callback.message.edit_text(text, reply_markup=main_menu(callback.from_user.id))
             except:
-                await callback.message.answer(text, reply_markup=main_menu())
+                await callback.message.answer(text, reply_markup=main_menu(callback.from_user.id))
     except Exception as e:
         logger.error(f"❌ logs: {e}")
         try:
-            await callback.message.edit_text("📭 Логов нет", reply_markup=main_menu())
+            await callback.message.edit_text("📭 Логов нет", reply_markup=main_menu(callback.from_user.id))
         except:
-            await callback.message.answer("📭 Логов нет", reply_markup=main_menu())
+            await callback.message.answer("📭 Логов нет", reply_markup=main_menu(callback.from_user.id))
     await callback.answer()
 
 @dp.callback_query(F.data == "back_menu")
 async def back_to_menu(callback: types.CallbackQuery):
     try:
         try:
-            await callback.message.edit_text("Главное меню:", reply_markup=main_menu())
+            await callback.message.edit_text("Главное меню:", reply_markup=main_menu(callback.from_user.id))
         except:
-            await callback.message.answer("Главное меню:", reply_markup=main_menu())
+            await callback.message.answer("Главное меню:", reply_markup=main_menu(callback.from_user.id))
     except Exception as e:
         logger.error(f"❌ back: {e}")
     await callback.answer()
 
 # ============================================================
-# 12. ФОНОВЫЙ ПРОЦЕСС
+# 13. ФОНОВЫЙ ПРОЦЕСС
 # ============================================================
 async def check_avito_loop():
     logger.info("🔄 Фоновый процесс запущен")
@@ -963,7 +989,7 @@ def check_filters(description, must_words):
         return False
 
 # ============================================================
-# 13. ЗАПУСК
+# 14. ЗАПУСК
 # ============================================================
 async def main():
     try:
