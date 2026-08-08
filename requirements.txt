@@ -3,3 +3,4 @@ beautifulsoup4==4.12.2
 requests==2.31.0
 fake-useragent==1.4.0
 curl-cffi==0.5.10
+psutil==5.9.6
